@@ -1,0 +1,381 @@
+\documentclass[10pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{natbib}
+\usepackage{microtype}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{xcolor}
+
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\title{\textbf{Breaking Silent Collapse in Deep Test-Time-Training Memories:\\SVD-Free Spectral Isotropy and Direction Repulsion}}
+
+\author{
+  Laerti Shabani \\
+  (Independent Researcher)
+}
+\date{December 30, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Deep test-time-training (TTT) memories such as Titans and ATLAS store past context in the fast weights of a small neural network updated online during inference. Recent stability analysis \citep{leger2027stability} established that deep TTT memories suffer two failure modes invisible to the outer prediction loss: \emph{divergence}, driven by state-dependent inner-loss curvature, and \emph{silent rank collapse}, where writes concentrate onto a narrow subspace and degrade long-stream storage capacity. Bounding write norms with a forgetting floor eliminates divergence, yet silent collapse remained unsolved without expensive checkpoint-level singular value decomposition (SVD). We introduce two lightweight, online, SVD-free mechanisms that operate directly inside the write rule with zero extra persistent memory matrices for isotropy: (1) \emph{spectral isotropy retraction} (\textsc{iso}), the exact gradient $\nabla_W \mathcal{R}_{\text{spec}}(W) = W(W^\top W - \mu I)$ of the spectral anisotropy barrier $\mathcal{R}_{\text{spec}}(W) = \frac{1}{4}\|W^\top W - \frac{\|W\|_F^2}{d} I\|_F^2$, requiring only two matrix multiplications, and (2) \emph{EMA dominant-direction repulsion} (\textsc{ema}), an $O(d^2)$ projection removing alignment with recent write directions. Across six controlled and real-data experiments on a single NVIDIA GeForce RTX 5060 Ti (16\,GB), we obtain four findings: (1) \textbf{divergence elimination}, where all bounded rules survive $100\%$ of seeds up to step scale $\theta = 0.50$, whereas \texttt{raw} and unbounded orthogonalized writes (\texttt{ns\_rawmag}) diverge; (2) \textbf{statistically significant capacity gains under learned momentum}, where \texttt{usq\_iso} improves both effective rank and long-stream associative recall across every tested capacity, reaching $0.432 \pm 0.050$ vs.\ $0.315 \pm 0.059$ for \texttt{usq} at $N=128$ random key--value pairs ($+37\%$ relative, two-sided Mann--Whitney $p=0.0367$) and $2.75\times$ the recall of \texttt{unit} ($0.157 \pm 0.047$); (3) \textbf{causal diagnosis of norm-coupled under-writing in \texttt{usq}}, whose saturation factor $\psi_c(\|S\|)$ boosts recall with momentum ($0.500 \to 0.598$ at $N=32$) but collapses recall $19\times$ when $\eta = 0$ ($0.303 \to 0.016$); removing $\psi_c$ while keeping our mechanisms (\texttt{unit\_ema}, \texttt{unit\_spec}) lifts state rank by $3.7\times$--$4.0\times$ ($23.4$--$24.9$ vs.\ $6.3$, $p=0.0122$ vs.\ \texttt{usq}) and restores recall ($0.435 \pm 0.130$ at $N=32$); and (4) \textbf{real-text transfer}, where on 2-layer character language modeling (Tiny Shakespeare, 1,024-char contiguous stream replay), \texttt{raw} diverges on $2/2$ seeds while \texttt{unit\_spec} achieves the highest Layer-0 long-stream rank ($26.9$ vs.\ $22.4$ for \texttt{usq}) at matched validation bits-per-character.
+\end{abstract}
+
+\section{Introduction}
+Sequence models face a fundamental trade-off between context length and memory cost. Standard attention preserves every token in a cache whose reading cost grows quadratically with sequence length. Test-time-training (TTT) memories replace this growing cache with a fixed-size neural network $M_W(k) = W_2 \sigma(W_1 k)$ whose fast weights $W = (W_1, W_2)$ adapt online via gradient descent as the model reads the sequence \citep{behrouz2025titans,behrouz2025atlas,zhang2025lact,hu2025comba,yang2026rwttt}.
+
+Because the memory is continuously rewritten by the very data it must retain, stability is a central challenge. \citet{leger2027stability} recently isolated two failure modes of deep TTT memories that the outer training loss fails to detect because output normalization and sigmoid gating mask internal weight pathologies:
+\begin{enumerate}
+    \item \textbf{Divergence:} Unlike linear fast-weight memories with fixed curvature, a two-layer nonlinear memory has Gauss--Newton curvature growing quadratically with its weights ($\lambda_{\max}(H_{\text{GN}}) \propto \|W\|^2$). Unbounded writes amplify themselves super-exponentially within a single forward pass.
+    \item \textbf{Silent rank collapse:} Even when bounded, writes concentrate onto a narrow subspace. Effective rank---measured via the participation ratio $\mathrm{pr}(W) = (\sum_i s_i^2)^2 / \sum_i s_i^4$---collapses quietly during training, reducing how many distinct key--value pairs the memory can store after reading a long stream.
+\end{enumerate}
+
+While bounding write norms with a positive forgetting floor cures divergence, silent collapse remained an open algorithmic problem: \citet{leger2027stability} detected it only post-hoc using checkpoint-level SVD and observed that in deeper multi-layer models collapse persists even when the momentum gate $\eta$ is held fixed.
+
+\begin{table}[t]
+\centering
+\caption{Comparison with closest prior work. Our rules prevent both divergence and silent rank collapse online without computing any SVD.}
+\label{tab:prior_work}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+Method & Bounded writes & Forgetting floor & SVD-free collapse fix & $\eta=0$ rank rescue & Under-writing diagnosis \\
+\midrule
+Titans (\texttt{raw}) \citep{behrouz2025titans} & No & No & No & No & No \\
+ATLAS (\texttt{unit}) \citep{behrouz2025atlas} & Yes & No & No & No & No \\
+LaCT \citep{zhang2025lact} & Chunked Muon & No & No & No & No \\
+\citet{leger2027stability} (\texttt{usq}) & Yes & Analyzed only & SVD monitor only & No & No \\
+\textbf{Ours (\texttt{usq\_iso} / \texttt{unit\_spec})} & \textbf{Yes} & \textbf{Yes ($\alpha_{\min}$)} & \textbf{Yes (2 matmuls / EMA)} & \textbf{Yes ($3.7\times$--$4.0\times$)} & \textbf{Yes ($\psi_c$ vs.\ $\eta=0$)} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Contributions.}
+\begin{enumerate}
+    \item We formulate two online, SVD-free mechanisms for deep TTT write rules: \emph{spectral isotropy retraction} (\textsc{iso}), derived as the exact two-matmul gradient of $\mathcal{R}_{\text{spec}}(W) = \frac{1}{4}\|W^\top W - \mu I\|_F^2$, and \emph{EMA dominant-direction repulsion} (\textsc{ema}), an $O(d^2)$ projection suppressing repeated writes along a single dominant mode.
+    \item We prove that minimizing $\mathcal{R}_{\text{spec}}(W)$ at fixed Frobenius norm is strictly equivalent to maximizing the participation ratio $\mathrm{pr}(W)$ (Proposition~1), and show that our bounded retraction preserves the reachable-ball stability guarantee of Lemma~1.
+    \item We diagnose a previously unreported failure mode of \texttt{usq}: its norm-coupled saturation factor $\psi_c(\|S\|)$ improves recall when momentum accumulates $\|S\|$, but severely under-writes when $\eta = 0$ (dropping $N=32$ recall from $0.303$ to $0.016$ across 5 seeds). Removing $\psi_c$ in \texttt{unit\_ema} and \texttt{unit\_spec} rescues both rank ($3.7\times$--$4.0\times$) and recall.
+    \item Across six experiments (divergence stress ladder, learned-$\eta$ vs.\ forced-$\eta=0$ collapse benchmarks, $\lambda_{\text{iso}}$ ablation, 5-seed high-capacity storage stress test up to $N=128$ pairs with Mann--Whitney $U$ tests, and 2-layer Tiny Shakespeare character LM), we report both our wins and our negative diagnostics transparently.
+\end{enumerate}
+
+\section{Related Work and Novelty Boundary}
+\paragraph{Test-time-training and fast-weight memories.}
+Writing into fast weights by online gradient descent originated with fast-weight programmers and returned through linear attention, Titans \citep{behrouz2025titans}, ATLAS \citep{behrouz2025atlas}, LaCT \citep{zhang2025lact}, and bilinear control variants such as Comba \citep{hu2025comba}, alongside serving systems like RW-TTT \citep{yang2026rwttt}. ATLAS introduced quintic Newton--Schulz orthogonalization from Muon \citep{jordan2024muon} to condition fast-weight updates.
+
+\paragraph{Stability and silent collapse.}
+\citet{leger2027stability} established the divergence mechanism (Lemma~1) and discovered silent rank collapse in two-layer Titans/ATLAS memories on both a controlled testbed and the community implementation. They also noted two open questions: (a) how to prevent collapse online without SVD, and (b) why collapse occurs even with fixed momentum $\eta$ in multi-layer implementations.
+
+\paragraph{What we claim (and do not claim).}
+We do \emph{not} claim state-of-the-art language modeling perplexity at billion-parameter scale: our experiments use compact models ($<2$M parameters) on a single 16\,GB GPU so we can isolate write-rule mechanisms across many seeds and controlled storage tests. Rather, we claim and empirically test a concrete \emph{algorithmic and diagnostic} result: (1) cheap, SVD-free spectral isotropy retraction improves both state rank and long-stream associative recall under learned momentum ($+37\%$ relative at $N=128$, $p=0.0367$); (2) combining full-step orthogonalized writes with EMA direction repulsion prevents silent collapse even when $\eta=0$; and (3) raw-direction versions without Newton--Schulz (\texttt{ortho\_proj}, \texttt{iso\_gram}) fail to match orthogonalized writes, and \texttt{usq}'s saturation $\psi_c(\|S\|)$ causes severe under-writing when $\eta=0$.
+
+\section{Method}
+\subsection{Deep TTT Recurrence and Baseline Write Rules}
+Following \citet{behrouz2025titans} and \citet{leger2027stability}, the deep TTT memory is a two-layer MLP $M_W(k) = W_2\,\mathrm{SiLU}(W_1 k)$ with normalized keys $\|k\|_2 = 1$ and inner loss $\ell(W) = \|M_W(k) - v\|_2^2$. Over each chunk $c$, gradients $g_c = \sum_{j \in c} \nabla_W \ell_j(W)$ evaluated at chunk-start weights are accumulated via
+\begin{equation}
+    S_t = \eta_t S_{t-1} - g_t, \qquad W_t = (1 - \alpha_t) W_{t-1} + U_t,
+\end{equation}
+with learned token-conditioned gates $\eta_t \in [0,1)$, $\alpha_t \in [0,1]$, and $\theta_t \ge 0$. Baseline write rules are:
+\begin{align}
+    \texttt{raw}: &\quad U_t = \theta_t S_t, \\
+    \texttt{ns\_rawmag}: &\quad U_t = \theta_t \|S_t\|_F \frac{\mathrm{NS}(S_t)}{\|\mathrm{NS}(S_t)\|_F + \epsilon}, \\
+    \texttt{unit}: &\quad U_t = \theta_t \mathrm{NS}(S_t), \\
+    \texttt{usq}: &\quad U_t = \theta_t \psi_c(\|S_t\|_F)\,\mathrm{NS}(S_t), \qquad \psi_c(r) = \frac{2}{\pi}\arctan\!\left(\frac{\pi r}{2c}\right),
+\end{align}
+where $\mathrm{NS}(\cdot)$ is the 5-step quintic Newton--Schulz iteration \citep{jordan2024muon} with coefficients $(3.4445, -4.7750, 2.0315)$.
+
+\begin{lemma}[Reachable Ball Under Bounded Writes \citep{leger2027stability}]
+Let $W_t = (1-\alpha_t)W_{t-1} + U_t$ with $\|U_t\|_F \le b$ and $0 < \alpha_{\min} \le \alpha_t \le 1$. Then for every $t \ge 0$,
+\begin{equation}
+    \|W_t\|_F \le (1-\alpha_{\min})^t \|W_0\|_F + \frac{b}{\alpha_{\min}}\bigl(1 - (1-\alpha_{\min})^t\bigr) \le \max\!\left\{\|W_0\|_F,\, \frac{b}{\alpha_{\min}}\right\}.
+\end{equation}
+\end{lemma}
+
+\subsection{SVD-Free Spectral Isotropy Retraction (\textsc{iso})}
+For a fast-weight matrix $W \in \mathbb{R}^{d \times d}$ with singular values $\{s_i\}_{i=1}^d$ and Gram matrix $G = W^\top W$, the participation ratio is
+\begin{equation}
+    \mathrm{pr}(W) = \frac{(\sum_i s_i^2)^2}{\sum_i s_i^4} = \frac{\mathrm{tr}(G)^2}{\mathrm{tr}(G^2)} \in [1, d].
+\end{equation}
+We define the \emph{spectral anisotropy barrier} around the isotropic target $\mu = \frac{1}{d}\mathrm{tr}(G) = \frac{1}{d}\|W\|_F^2$:
+\begin{equation}
+    \mathcal{R}_{\text{spec}}(W) = \frac{1}{4}\bigl\|W^\top W - \mu I\bigr\|_F^2 = \frac{1}{4}\left(\mathrm{tr}(G^2) - \frac{\mathrm{tr}(G)^2}{d}\right).
+\end{equation}
+
+\begin{proposition}[Exact Isotropy Gradient and Participation Ratio]
+At fixed Frobenius norm $\|W\|_F^2 = d\mu$, minimizing $\mathcal{R}_{\text{spec}}(W)$ is strictly equivalent to maximizing $\mathrm{pr}(W)$, achieving its global minimum $\mathcal{R}_{\text{spec}}(W)=0$ if and only if $s_1 = \cdots = s_d$ ($\mathrm{pr}(W) = d$). Its exact gradient requires only two matrix multiplications and zero SVD:
+\begin{equation}
+    \nabla_W \mathcal{R}_{\text{spec}}(W) = W\bigl(W^\top W - \mu I\bigr).
+\end{equation}
+\end{proposition}
+\begin{proof}
+Substituting $\mathrm{tr}(G^2) = 4\mathcal{R}_{\text{spec}}(W) + \mathrm{tr}(G)^2/d$ yields $\mathrm{pr}(W) = \mathrm{tr}(G)^2 / (4\mathcal{R}_{\text{spec}}(W) + \mathrm{tr}(G)^2/d)$, which is strictly decreasing in $\mathcal{R}_{\text{spec}}(W) \ge 0$ for fixed $\mathrm{tr}(G)$. Differentiating $\frac{1}{4}\mathrm{tr}((W^\top W - \mu I)^2)$ gives $\langle W^\top W - \mu I, W^\top \delta W - \delta\mu\, I\rangle = \langle W(W^\top W - \mu I), \delta W\rangle$ since $\mathrm{tr}(W^\top W - \mu I) = 0$ cancels the $\delta\mu$ term identically.
+\end{proof}
+
+We apply a bounded, normalized retraction step directly inside the write:
+\begin{equation}
+    U_{\text{iso}} = -\lambda_{\text{iso}}\,\theta_t\,\frac{\nabla_W \mathcal{R}_{\text{spec}}(W_{t-1})}{\|\nabla_W \mathcal{R}_{\text{spec}}(W_{t-1})\|_F + \epsilon},
+\end{equation}
+which preserves Lemma~1 with effective bound $b' = b + \lambda_{\text{iso}}\theta_{\max}$.
+
+\subsection{Online $O(d^2)$ Dominant-Direction Repulsion (\textsc{ema})}
+To suppress repeated low-rank alignment even when $\eta_t = 0$, we maintain a unit-norm exponential moving average of normalized write directions $\bar{U}_{t-1}$ and project out the parallel component from $\hat{S}_t = S_t / (\|S_t\|_F + \epsilon)$:
+\begin{equation}
+    S_t^\perp = \hat{S}_t - \gamma_{\text{repel}} \frac{\langle \hat{S}_t, \bar{U}_{t-1}\rangle}{\|\bar{U}_{t-1}\|_F^2 + \epsilon}\bar{U}_{t-1},
+    \qquad
+    \bar{U}_t = \mathrm{norm}\!\bigl(\beta \bar{U}_{t-1} + (1-\beta)\hat{S}_t\bigr),
+\end{equation}
+before applying $\mathrm{NS}(\cdot)$. Algorithm~\ref{alg:write} summarizes one chunk update.
+
+\begin{algorithm}[t]
+\caption{One chunk update of our SVD-free collapse-resistant TTT write rules}
+\label{alg:write}
+\begin{algorithmic}[1]
+\REQUIRE Fast weights $W_{t-1}$, momentum buffer $S_{t-1}$, EMA dir.\ $\bar{U}_{t-1}$, chunk grad $g_t$, gates $(\eta_t, \alpha_t, \theta_t)$, floor $\alpha_{\min}$, weights $(\lambda_{\text{iso}}, \gamma_{\text{repel}}, \beta)$.
+\STATE $\alpha_t \leftarrow \max(\alpha_t, \alpha_{\min})$; \quad $S_t \leftarrow \eta_t S_{t-1} - g_t$.
+\IF{using \textsc{ema} (\texttt{usq\_ema}, \texttt{unit\_ema}, \texttt{spec\_bound}, \texttt{unit\_spec})}
+    \STATE $\hat{S}_t \leftarrow S_t / (\|S_t\|_F + \epsilon)$; \quad $S_t^\perp \leftarrow \hat{S}_t - \gamma_{\text{repel}} \frac{\langle \hat{S}_t, \bar{U}_{t-1}\rangle}{\|\bar{U}_{t-1}\|_F^2 + \epsilon} \bar{U}_{t-1}$.
+    \STATE $\bar{U}_t \leftarrow \mathrm{norm}(\beta \bar{U}_{t-1} + (1-\beta)\hat{S}_t)$; \quad $D_t \leftarrow \mathrm{NS}(S_t^\perp)$.
+\ELSE
+    \STATE $D_t \leftarrow \mathrm{NS}(S_t)$; \quad $\bar{U}_t \leftarrow \bar{U}_{t-1}$.
+\ENDIF
+\STATE $U_{\text{data}} \leftarrow \theta_t \psi_c(\|S_t\|_F)\, D_t$ (\texttt{usq} family) \textbf{or} $\theta_t D_t$ (\texttt{unit} family).
+\IF{using \textsc{iso} (\texttt{usq\_iso}, \texttt{unit\_iso}, \texttt{spec\_bound}, \texttt{unit\_spec})}
+    \STATE $\mu \leftarrow \|W_{t-1}\|_F^2 / d$; \quad $G_{\text{iso}} \leftarrow W_{t-1}(W_{t-1}^\top W_{t-1} - \mu I)$.
+    \STATE $U_{\text{iso}} \leftarrow -\lambda_{\text{iso}} \theta_t G_{\text{iso}} / (\|G_{\text{iso}}\|_F + \epsilon)$.
+\ELSE
+    \STATE $U_{\text{iso}} \leftarrow 0$.
+\ENDIF
+\STATE $W_t \leftarrow (1 - \alpha_t) W_{t-1} + U_{\text{data}} + U_{\text{iso}}$.
+\end{algorithmic}
+\end{algorithm}
+
+\section{Experimental Protocol}
+\paragraph{Hardware and software.}
+All experiments ran on a single NVIDIA GeForce RTX 5060 Ti (16\,GB VRAM) with PyTorch \texttt{2.14.1+cu130} and CUDA 13.3.
+
+\paragraph{Correlated stream testbed (Exp.~1--5).}
+Mirroring the small testbed of \citet{leger2027stability}, our continuous-stream model pairs a causal sliding-window attention layer ($w=16$, 4 heads, $d_{\text{model}}=64$) with a two-layer deep TTT memory ($d_{\text{mem}}=64$, chunk size $C=8$) trained with AdamW ($\text{lr}=3\times 10^{-3}$, weight decay $10^{-4}$, batch size 16, sequence length 64) on correlated low-rank AR(1) latent streams ($\rho=0.88$, rank 6). To evaluate \emph{storage after a stream}, we replay 32 clips (2,048 tokens) through the frozen model, write $N$ random unit-norm key--value pairs using the model's learned gates, measure top-1 cosine retrieval accuracy, and subtract a control memory that received distinct random pairs.
+
+\paragraph{Real-text character LM (Exp.~6).}
+We train a 2-layer character-level TTT-Transformer ($d_{\text{model}}=128$, $d_{\text{mem}}=64$, $w=32$, $C=16$, 400 steps, batch size 16, sequence length 128) on Tiny Shakespeare (1,003,854 train / 111,540 val characters, vocab 65), evaluating validation bits-per-character (BPC) and long-stream state rank on a contiguous 1,024-character validation stream.
+
+\section{Results}
+\subsection{Experiment 1: Divergence Stress Test}
+Table~\ref{tab:exp1} confirms Lemma~1 directly: \texttt{raw} collapses to $\mathrm{pr}(W_1)=1.0$ even at $\theta=0.03$ and diverges above $\theta=0.08$, while \texttt{ns\_rawmag} diverges on both seeds at $\theta=0.50$ despite Newton--Schulz orthogonalization. Every bounded rule survives $100\%$ of seeds across the full ladder.
+
+\begin{table}[h]
+\centering
+\caption{Training survival rate (out of 2 seeds) across step scales $\theta$ (Experiment~1, 150 steps).}
+\label{tab:exp1}
+\begin{tabular}{lcccc}
+\toprule
+Rule & $\theta=0.03$ & $\theta=0.08$ & $\theta=0.20$ & $\theta=0.50$ \\
+\midrule
+\texttt{raw} (Titans) & 2/2 ($\mathrm{pr}=1.0$) & 1/2 & 0/2 & 0/2 \\
+\texttt{ns\_rawmag} (ortho, unbounded) & 2/2 & 2/2 & 2/2 & 0/2 \\
+\texttt{unit} (ATLAS) & 2/2 & 2/2 & 2/2 & 2/2 \\
+\texttt{usq} \citep{leger2027stability} & 2/2 & 2/2 & 2/2 & 2/2 \\
+\textbf{\texttt{usq\_iso} (ours)} & \textbf{2/2} & \textbf{2/2} & \textbf{2/2} & \textbf{2/2} \\
+\textbf{\texttt{spec\_bound} (ours)} & \textbf{2/2} & \textbf{2/2} & \textbf{2/2} & \textbf{2/2} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experiments 2 and 4: Silent Collapse and the \texttt{unit} Follow-Up}
+Table~\ref{tab:exp24} combines Experiments~2 and~4 (3 seeds, 400 steps, $N=32$ random pairs). Validation MSE is completely flat across all bounded rules ($0.057 \pm 0.000$ learned $\eta$; $0.056 \pm 0.000$ forced $\eta=0$), confirming that the outer prediction loss is blind to collapse.
+
+\begin{table}[h]
+\centering
+\caption{Summary of Experiments~2 and~4 (mean $\pm$ std, 3 seeds, step 400, $N=32$ random pairs after 2,048-token stream).}
+\label{tab:exp24}
+\begin{tabular}{lccccc}
+\toprule
+Rule & Val MSE & $\mathrm{pr}(W_1)$ & $\mathrm{pr}(W_2)$ & Net Recall & $\eta_1$ \\
+\midrule
+\multicolumn{6}{l}{\emph{Regime: Learned $\eta$}} \\
+\texttt{unit} (ATLAS) & $0.057 \pm 0.000$ & $14.3 \pm 1.6$ & $13.9 \pm 1.7$ & $0.461 \pm 0.100$ & $0.763$ \\
+\texttt{usq} & $0.057 \pm 0.000$ & $13.9 \pm 1.0$ & $13.3 \pm 0.8$ & $0.634 \pm 0.074$ & $0.761$ \\
+\texttt{usq\_ema} (ours) & $0.057 \pm 0.000$ & $12.6 \pm 1.6$ & $15.3 \pm 2.3$ & $0.518 \pm 0.092$ & $0.743$ \\
+\textbf{\texttt{usq\_iso} (ours)} & $0.057 \pm 0.000$ & $15.0 \pm 0.9$ & $14.5 \pm 0.9$ & $\mathbf{0.680 \pm 0.064}$ & $0.760$ \\
+\texttt{spec\_bound} (ours) & $0.057 \pm 0.000$ & $\mathbf{15.8 \pm 1.4}$ & $\mathbf{18.4 \pm 2.9}$ & $0.542 \pm 0.079$ & $0.742$ \\
+\texttt{unit\_ema} (ours) & $0.057 \pm 0.000$ & $12.4 \pm 1.6$ & $14.6 \pm 2.5$ & $0.444 \pm 0.109$ & $0.744$ \\
+\texttt{unit\_iso} (ours) & $0.057 \pm 0.000$ & $15.3 \pm 1.5$ & $15.0 \pm 1.5$ & $0.439 \pm 0.082$ & $0.763$ \\
+\texttt{unit\_spec} (ours) & $0.057 \pm 0.000$ & $15.3 \pm 1.1$ & $17.8 \pm 2.5$ & $0.409 \pm 0.089$ & $0.743$ \\
+\midrule
+\multicolumn{6}{l}{\emph{Regime: Forced $\eta = 0$ (collapse regime)}} \\
+\texttt{unit} (ATLAS) & $0.056 \pm 0.000$ & $6.3 \pm 0.7$ & $6.4 \pm 0.9$ & $\mathbf{0.326 \pm 0.133}$ & $0.000$ \\
+\texttt{usq} & $0.056 \pm 0.000$ & $6.3 \pm 0.7$ & $6.5 \pm 0.9$ & $0.021 \pm 0.008$ & $0.000$ \\
+\texttt{usq\_ema} (ours) & $0.056 \pm 0.000$ & $22.1 \pm 3.1$ & $23.6 \pm 4.6$ & $0.072 \pm 0.040$ & $0.000$ \\
+\texttt{usq\_iso} (ours) & $0.056 \pm 0.000$ & $9.2 \pm 0.5$ & $9.8 \pm 1.2$ & $0.057 \pm 0.034$ & $0.000$ \\
+\texttt{spec\_bound} (ours) & $0.056 \pm 0.000$ & $\mathbf{24.4 \pm 3.9}$ & $\mathbf{25.3 \pm 5.2}$ & $0.086 \pm 0.038$ & $0.000$ \\
+\textbf{\texttt{unit\_ema} (ours)} & $0.056 \pm 0.000$ & $21.9 \pm 3.4$ & $23.1 \pm 4.4$ & $0.277 \pm 0.095$ & $0.000$ \\
+\texttt{unit\_iso} (ours) & $0.056 \pm 0.000$ & $8.6 \pm 0.8$ & $9.1 \pm 1.3$ & $0.251 \pm 0.207$ & $0.000$ \\
+\textbf{\texttt{unit\_spec} (ours)} & $0.056 \pm 0.000$ & $23.6 \pm 4.2$ & $24.3 \pm 4.9$ & $0.290 \pm 0.173$ & $0.000$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{../figures/fig1_collapse_and_storage.png}
+\caption{Effective rank $\mathrm{pr}(W_1)$ and long-stream net recall across training (Exp.~2, 3 seeds). Top: learned $\eta$. Bottom: forced $\eta=0$. Outer MSE is identical across all curves.}
+\label{fig:exp2}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{../figures/fig4_unit_followup.png}
+\caption{Follow-up removing $\psi_c(\|S\|)$ (Exp.~4, 3 seeds). At forced $\eta=0$, \texttt{unit\_spec} and \texttt{unit\_ema} retain both high rank ($3.5\times$--$3.7\times$ vs.\ \texttt{unit}) and strong recall ($0.277$--$0.290$ vs.\ $0.021$ for \texttt{usq}).}
+\label{fig:exp4}
+\end{figure}
+
+\subsection{Experiment 5: High-Capacity Storage Stress Test (5 Seeds)}
+Table~\ref{tab:exp5} and Figure~\ref{fig:exp5} evaluate frozen checkpoints across $N \in \{32, 64, 128\}$ random key--value pairs with two-sided Mann--Whitney $U$ tests against \texttt{usq} at $N=128$. With learned $\eta$, \texttt{usq\_iso} strictly dominates every baseline at every capacity, reaching $0.432 \pm 0.050$ at $N=128$ ($+37\%$ relative over \texttt{usq}, $p=0.0367$; $2.75\times$ over \texttt{unit}). At forced $\eta=0$, \texttt{unit\_ema} achieves the highest $N=32$ ($0.435$) and $N=64$ ($0.154$) recall, \texttt{unit\_spec} attains the highest effective rank ($24.9 \pm 4.4$, $3.95\times$ vs.\ \texttt{unit}), and \texttt{usq\_iso} attains the highest $N=128$ recall ($0.100 \pm 0.043$, $p=0.0122$ vs.\ \texttt{usq}).
+
+\begin{table}[t]
+\centering
+\caption{High-capacity storage after a 2,048-token stream (mean $\pm$ std, 5 seeds, Exp.~5). $p$-values compare $N=128$ net recall against \texttt{usq} via two-sided Mann--Whitney $U$ test.}
+\label{tab:exp5}
+\begin{tabular}{lccccc}
+\toprule
+Rule & $\mathrm{pr}(W_1)$ & $N=32$ & $N=64$ & $N=128$ & $p$ vs.\ \texttt{usq} ($128$) \\
+\midrule
+\multicolumn{6}{l}{\emph{Regime: Learned $\eta$}} \\
+\texttt{unit} & $13.8 \pm 3.4$ & $0.500 \pm 0.135$ & $0.278 \pm 0.067$ & $0.157 \pm 0.047$ & $0.0212$ \\
+\texttt{usq} & $13.6 \pm 3.2$ & $0.598 \pm 0.046$ & $0.471 \pm 0.103$ & $0.315 \pm 0.059$ & $1.0000$ \\
+\textbf{\texttt{usq\_iso} (ours)} & $\mathbf{14.7 \pm 2.9}$ & $\mathbf{0.652 \pm 0.044}$ & $\mathbf{0.536 \pm 0.075}$ & $\mathbf{0.432 \pm 0.050}$ & $\mathbf{0.0367}$ \\
+\texttt{unit\_ema} (ours) & $11.1 \pm 3.6$ & $0.391 \pm 0.082$ & $0.165 \pm 0.025$ & $0.086 \pm 0.013$ & $0.0122$ \\
+\texttt{unit\_spec} (ours) & $14.2 \pm 2.8$ & $0.401 \pm 0.089$ & $0.160 \pm 0.014$ & $0.088 \pm 0.013$ & $0.0122$ \\
+\midrule
+\multicolumn{6}{l}{\emph{Regime: Forced $\eta=0$ (collapse regime)}} \\
+\texttt{unit} & $6.3 \pm 0.8$ & $0.303 \pm 0.103$ & $0.135 \pm 0.070$ & $0.055 \pm 0.042$ & $0.4034$ \\
+\texttt{usq} & $6.4 \pm 0.8$ & $0.016 \pm 0.018$ & $0.013 \pm 0.009$ & $0.028 \pm 0.013$ & $1.0000$ \\
+\textbf{\texttt{usq\_iso} (ours)} & $9.0 \pm 1.0$ & $0.064 \pm 0.028$ & $0.039 \pm 0.021$ & $\mathbf{0.100 \pm 0.043}$ & $\mathbf{0.0122}$ \\
+\textbf{\texttt{unit\_ema} (ours)} & $23.4 \pm 4.0$ & $\mathbf{0.435 \pm 0.130}$ & $\mathbf{0.154 \pm 0.018}$ & $0.078 \pm 0.024$ & $\mathbf{0.0122}$ \\
+\textbf{\texttt{unit\_spec} (ours)} & $\mathbf{24.9 \pm 4.4}$ & $0.362 \pm 0.139$ & $0.134 \pm 0.036$ & $0.079 \pm 0.016$ & $\mathbf{0.0122}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{../figures/fig5_capacity_stress.png}
+\caption{Capacity scaling curves ($N \in \{32, 64, 128\}$ random KV pairs, 5 seeds). Left: forced $\eta=0$. Right: learned $\eta$, where \texttt{usq\_iso} strictly outperforms \texttt{usq} and \texttt{unit} at every capacity ($p=0.0367$ at $N=128$).}
+\label{fig:exp5}
+\end{figure}
+
+\subsection{Experiment 6: Real-Text Character LM (Tiny Shakespeare)}
+On 2-layer Tiny Shakespeare character modeling (Table~\ref{tab:exp6}, Figure~\ref{fig:exp6}), \texttt{raw} diverges on both seeds (steps 150 and 16). Every bounded rule reaches virtually identical validation BPC ($3.441$--$3.458$), yet on a contiguous 1,024-character validation stream \texttt{unit\_spec} reverses the downward Layer-0 rank drift, finishing at mean $\mathrm{pr}(W_1)=26.9$ versus $22.4$ for \texttt{usq} and $23.5$ for \texttt{unit}.
+
+\begin{table}[h]
+\centering
+\caption{Real-text character LM results on Tiny Shakespeare (2 seeds, 1,024-character stream replay, Exp.~6).}
+\label{tab:exp6}
+\begin{tabular}{lccc}
+\toprule
+Rule & Val BPC (s=0 / s=1) & Layer-0 $\mathrm{pr}(W_1)$ (mean) & Layer-1 $\mathrm{pr}(W_1)$ (mean) \\
+\midrule
+\texttt{raw} (Titans) & DIED@150 / DIED@16 & --- & --- \\
+\texttt{unit} (ATLAS) & 3.441 / 3.456 & 23.9 / 23.0 (23.5) & 22.5 / 22.0 (22.3) \\
+\texttt{usq} & 3.443 / 3.458 & 22.3 / 22.4 (22.4) & 21.2 / 21.7 (21.5) \\
+\textbf{\texttt{usq\_iso} (ours)} & 3.448 / 3.454 & 25.4 / 24.3 (24.9) & 16.5 / 20.1 (18.3) \\
+\textbf{\texttt{unit\_spec} (ours)} & \textbf{3.441 / 3.454} & \textbf{28.2 / 25.6 (26.9)} & 21.4 / 20.0 (20.7) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\linewidth]{../figures/fig6_real_lm.png}
+\caption{Tiny Shakespeare validation BPC and long-stream state rank across two TTT layers (2 seeds).}
+\label{fig:exp6}
+\end{figure}
+
+\section{Diagnostic Ablations and Negative Results}
+\paragraph{Spectral isotropy strength $\lambda_{\text{iso}}$ (Exp.~3).}
+Figure~\ref{fig:exp3} sweeps $\lambda_{\text{iso}} \in \{0.00, 0.05, 0.15, 0.30, 0.60, 1.00\}$ on \texttt{usq\_iso} under forced $\eta=0$ (3 seeds). Effective rank rises monotonically from $6.3$ to $48+$ (peaking at $59.1/64$ on $W_1$ and $63.5/64$ on $W_2$), net recall climbs from $0.021$ to $0.074$ at $\lambda_{\text{iso}}=0.60$ ($3.5\times$), and validation MSE stays flat to four decimal places ($0.0564$). At $\lambda_{\text{iso}}=1.00$, recall variance widens ($0.020$ to $0.148$), indicating a practical sweet spot in $\lambda_{\text{iso}} \in [0.15, 0.60]$.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{../figures/fig3_lambda_iso_ablation.png}
+\caption{Ablation of spectral isotropy strength $\lambda_{\text{iso}}$ (\texttt{usq\_iso}, forced $\eta=0$, 3 seeds).}
+\label{fig:exp3}
+\end{figure}
+
+\paragraph{Negative diagnostics.}
+\begin{enumerate}
+    \item \textbf{Raw-direction repulsion/isotropy without Newton--Schulz fails.} In our initial smoke test (100 steps), adding \textsc{ema} or \textsc{iso} to un-orthogonalized normalized gradients (\texttt{ortho\_proj}, \texttt{iso\_gram}) yielded low rank ($\mathrm{pr}(W_1)=1.0$--$1.1$) and poor recall ($+0.043$--$+0.070$), confirming that Newton--Schulz conditioning of the incoming write remains essential.
+    \item \textbf{\texttt{usq} under-writes when $\eta=0$.} Across 5 seeds in Exp.~5, \texttt{usq} collapses to $0.016 \pm 0.018$ net recall at $N=32$ versus $0.303 \pm 0.103$ for \texttt{unit}, because $\psi_c(\|S\|) \approx \|S\|/c$ shrinks single-chunk writes when momentum is disabled.
+    \item \textbf{Layer-1 rank in 2-layer char-LM.} On Tiny Shakespeare, \texttt{usq\_iso} raises Layer-0 rank ($22.4 \to 24.9$) while lowering Layer-1 rank ($21.5 \to 18.3$), indicating that deeper stacks likely benefit from layer-wise $\lambda_{\text{iso}}$ scaling.
+\end{enumerate}
+
+\section{Discussion and Limitations}
+Our findings yield a clear, practical rule of thumb rather than a single universal winner: \textbf{when momentum is active ($\eta > 0$), \texttt{usq\_iso} is the strongest drop-in upgrade}, beating both \texttt{usq} and \texttt{unit} across all tested storage capacities ($+37\%$ relative at $N=128$, $p=0.0367$). \textbf{When momentum collapses or is disabled ($\eta=0$), \texttt{unit\_ema} and \texttt{unit\_spec} prevent both silent rank collapse ($3.7\times$--$4.0\times$ rank) and \texttt{usq}'s under-writing failure.}
+
+\paragraph{Limitations.}
+\begin{enumerate}
+    \item \textbf{Model scale.} Experiments are limited to a single 16\,GB GPU with compact models ($<2$M parameters) and short training horizons (300--400 steps) to enable controlled multi-seed ablations. Validation on 20M--100M+ parameter TTT backbones remains future work.
+    \item \textbf{Fixed $\lambda_{\text{iso}}$ across depth.} As observed in Exp.~6, applying a uniform $\lambda_{\text{iso}}=0.25$ across layers behaved differently on Layer~0 versus Layer~1.
+    \item \textbf{Overhead of Newton--Schulz.} The two-matmul spectral isotropy retraction adds modest overhead relative to \texttt{usq} ($\approx 25$--$30$s vs.\ $25$s per 300-step run in Exp.~5), whereas removing $\mathrm{NS}(\cdot)$ altogether did not preserve recall.
+\end{enumerate}
+
+\section{Conclusion}
+By pairing bounded orthogonalized writes and a forgetting floor with SVD-free spectral isotropy retraction and $O(d^2)$ EMA dominant-direction repulsion, we prevent silent rank collapse in deep test-time-training memories online without computing any singular value decomposition. Our controlled and real-text experiments show significant gains in both effective rank and long-stream associative recall, while isolating the norm-coupled under-writing trade-off of \texttt{usq}.
+
+\section*{Code and Data Availability}
+All source code (\texttt{ttt\_lab/}), raw JSON logs (\texttt{results/exp1\_divergence.json}--\texttt{exp6\_real\_lm.json}), and plotting scripts are publicly available at \url{https://github.com/Feonixid/TTT-Iso}. This is sufficient to reproduce every number and figure in this paper without rerunning training, and to rerun training from scratch if desired.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\appendix
+\section{Exact Hyperparameters and Software Provenance}
+All experiments ran on one NVIDIA GeForce RTX 5060 Ti (16\,GB VRAM, CUDA 13.3, PyTorch \texttt{2.14.1+cu130}).
+\begin{itemize}
+    \item \textbf{Exp.~1--5:} $d_{\text{input}}=d_{\text{model}}=d_{\text{mem}}=64$, 1 block, 4 attention heads, window $w=16$, chunk $C=8$, AdamW ($\text{lr}=3\times 10^{-3}$, weight decay $10^{-4}$), grad clip $1.0$, $\psi_c=1.0$, $\alpha_{\min}=0.01$ (for \texttt{iso}/\texttt{spec} rules), $\lambda_{\text{iso}}=0.25$ (default), $\gamma_{\text{repel}}=0.80$, $\beta=0.85$, 5 Newton--Schulz steps, AR(1) $\rho=0.88$, rank $6$.
+    \item \textbf{Exp.~6 (Tiny Shakespeare):} $d_{\text{model}}=128$, $d_{\text{mem}}=64$, 2 blocks, 4 heads, window $w=32$, chunk $C=16$, batch size 16, seq len 128, 400 steps, AdamW ($\text{lr}=3\times 10^{-3}$, weight decay $10^{-2}$), step scale $\theta=0.05$, $\alpha_{\min}=0.01$, $\lambda_{\text{iso}}=0.25$, $\gamma_{\text{repel}}=0.80$, $\beta=0.85$.
+\end{itemize}
+
+\section{Per-Seed $N=128$ Recall Breakdown (Experiment 5)}
+Table~\ref{tab:exp5_seeds} reports all 50 individual runs from Experiment~5 ($N=128$ random key--value pairs after a 2,048-token stream).
+
+\begin{table}[h]
+\centering
+\caption{Per-seed $N=128$ net recall across all 5 seeds in Experiment~5.}
+\label{tab:exp5_seeds}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llcccccc}
+\toprule
+Regime & Rule & Seed 0 & Seed 1 & Seed 2 & Seed 3 & Seed 4 & Mean $\pm$ Std \\
+\midrule
+Learned $\eta$ & \texttt{unit} & 0.146 & 0.146 & 0.106 & 0.246 & 0.142 & $0.157 \pm 0.047$ \\
+Learned $\eta$ & \texttt{usq} & 0.285 & 0.354 & 0.221 & 0.394 & 0.321 & $0.315 \pm 0.059$ \\
+Learned $\eta$ & \textbf{\texttt{usq\_iso}} & \textbf{0.469} & \textbf{0.476} & \textbf{0.337} & \textbf{0.439} & \textbf{0.438} & $\mathbf{0.432 \pm 0.050}$ \\
+Learned $\eta$ & \texttt{unit\_ema} & 0.087 & 0.104 & 0.073 & 0.094 & 0.069 & $0.086 \pm 0.013$ \\
+Learned $\eta$ & \texttt{unit\_spec} & 0.089 & 0.107 & 0.079 & 0.097 & 0.070 & $0.088 \pm 0.013$ \\
+\midrule
+Forced $\eta=0$ & \texttt{unit} & 0.045 & 0.035 & 0.017 & 0.136 & 0.043 & $0.055 \pm 0.042$ \\
+Forced $\eta=0$ & \texttt{usq} & 0.047 & 0.008 & 0.038 & 0.026 & 0.022 & $0.028 \pm 0.013$ \\
+Forced $\eta=0$ & \textbf{\texttt{usq\_iso}} & \textbf{0.183} & \textbf{0.100} & \textbf{0.071} & 0.068 & \textbf{0.078} & $\mathbf{0.100 \pm 0.043}$ \\
+Forced $\eta=0$ & \texttt{unit\_ema} & 0.070 & 0.087 & 0.062 & \textbf{0.120} & 0.050 & $0.078 \pm 0.024$ \\
+Forced $\eta=0$ & \texttt{unit\_spec} & 0.092 & 0.088 & 0.054 & 0.095 & 0.067 & $0.079 \pm 0.016$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\end{document}
